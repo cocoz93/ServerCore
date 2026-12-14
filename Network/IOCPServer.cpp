@@ -9,6 +9,14 @@
 
 #include "CoreAffinity.h"
 
+#ifdef _WIN32
+#include <mstcpip.h>   // SIO_KEEPALIVE_VALS · tcp_keepalive (살아 있음 확인)
+#include <MSWSock.h>   // ConnectEx · SO_UPDATE_CONNECT_CONTEXT (붙기 한도)
+#else
+#include <fcntl.h>     // O_NONBLOCK (붙기 한도)
+#include <poll.h>      // poll (붙기 한도)
+#endif
+
 extern void SignalProcessShutdown(); // main 쪽에 정의된 종료 알림 함수
 
 
@@ -39,6 +47,9 @@ void CSession::Initialize(SOCKET socket, int64_t sessionId, int tag)
     _socket = socket;
     _sessionId = sessionId;
     _tag = tag;
+    _disconnectReason.store(DISCONNECT_REASON_UNSET, std::memory_order_relaxed);
+    _closeAfterSend.store(false, std::memory_order_relaxed);
+    _closeAfterSendFired.store(false, std::memory_order_relaxed);
     _disconnecting = FALSE;
     _sendSubmitBusy = FALSE;
     _sendInFlight = 0;
@@ -99,12 +110,12 @@ void CSession::Close()
 
 // CIOCPServer Implementation
 
-CIOCPServer::CIOCPServer(int port, int maxClients, ServerMode mode,
+CIOCPServer::CIOCPServer(int port, int maxClients, const char* serverName,
                          CMonitorManager& monitor, int workerThreads, int sendWorkers, int rioWorkers,
                          int completionBatch, int sendDepth)
     : _port(port)
     , _maxClients(maxClients)
-    , _serverMode(mode)
+    , _serverName(serverName != nullptr ? serverName : "")
     , _configuredWorkers(workerThreads)
     , _configuredSendWorkers(sendWorkers)
     , _configuredRioWorkers(rioWorkers)
@@ -119,6 +130,9 @@ CIOCPServer::CIOCPServer(int port, int maxClients, ServerMode mode,
 #endif
 {
     // 멤버 변수만 초기화
+
+    // 받은 바이트 자르기 기본값 — 전체 길이 머리(4바이트). 다른 규약은 쓰는 쪽이 SetFramer 로 바꾼다
+    _framer = std::make_unique<CTotalLengthFramer>();
 }
 
 CIOCPServer::~CIOCPServer()
@@ -134,6 +148,24 @@ bool CIOCPServer::Start()
         LOG_ERROR_STREAM("[Error] maxClients(" << _maxClients << ") out of range. valid: 1~" << CSession::SESSION_MAX_COUNT);
         return false;
     }
+
+    // 자르기 부품의 최대를 담을 수 있나 — 받은 메시지는 CSerialBuffer 하나에 담는다(ParsePackets).
+    //   기본 버퍼(MAX_PACKET_SIZE)를 넘는 메시지는 큰 버퍼에 담으니 상한은 큰 버퍼다
+    if (_framer->MaxMessageSize() > MAX_LARGE_PACKET_SIZE)
+    {
+        SLOG_ERROR("[Error] Framer {} max {} > buffer {}", _framer->Name(), _framer->MaxMessageSize(), MAX_LARGE_PACKET_SIZE);
+        return false;
+    }
+    SLOG_INFO("[Network] Framer = {} (max {})", _framer->Name(), _framer->MaxMessageSize());
+
+    // 받기 링이 자르기 부품 최대를 담나 — 링은 크기 − 1 까지 담는다(RingBuffer.h GetFreeSize). 못 담으면 그 크기의 메시지는 영영 다 안 모인다
+    if (_recvRingBytes <= _framer->MaxMessageSize())
+    {
+        SLOG_ERROR("[Error] Recv ring {} <= framer max {} (SetSessionBufferSizes)", _recvRingBytes, _framer->MaxMessageSize());
+        return false;
+    }
+    if (_recvRingBytes != DEFAULT_SESSION_RING_BYTES || _sendRingBytes != DEFAULT_SESSION_RING_BYTES)
+        SLOG_INFO("[Network] Session rings = recv {} · send {} (x {} sessions)", _recvRingBytes, _sendRingBytes, _maxClients);
 
     // 송신 깊이 확정 — 뒤따르는 모든 준비물이 이 값을 읽는다(RIO의 요청 큐 깊이·완료 큐 크기,
     //   워커·완료 처리의 게이트). 그래서 어떤 자원보다 먼저 정하고 이후 불변으로 둔다.
@@ -182,6 +214,16 @@ bool CIOCPServer::Start()
         return false;
     }
 
+    // 큰 버퍼 풀 — 받은 메시지가 기본 버퍼(MAX_PACKET_SIZE)를 넘을 때만 쓴다(자르기 부품 최대가 그보다 클 때).
+    //   워밍업 0 — 그런 메시지가 안 오면 청크를 하나도 만들지 않는다. 청크 하나가 슬롯 1,024개(윈도) · 1,365개(리눅스) × 4,098B ≈ 4.2 · 5.6MB
+    //   (슬롯 수는 풀이 sizeof 로 정한다 · framer_test 가 찍는 값)라 미리 잡지 않고, 처음 쓰는 워커 스레드가 그때 하나 잡는다.
+    CSerialBuffer::_TlsLargeMsgFreeList = new LockFree::CExternalTlsFreeList<CLargeSerialBuffer>(0);
+    if (!CSerialBuffer::_TlsLargeMsgFreeList->Init())
+    {
+        LOG_ERROR_STREAM("Failed to init large SerialBuffer FreeList");
+        return false;
+    }
+
     // 인덱스 스택 초기화 (maxClients만큼 사전 할당)
     if (!_availableIndices.Init(_maxClients))
     {
@@ -214,8 +256,8 @@ bool CIOCPServer::Start()
         return false;
     }
 
-    // Listen 소켓 생성
-    if (!CreateListenSocket())
+    // Listen 소켓 생성 — 생성자 포트 0 이면 열지 않는다(듣기 없음 · 접속 받는 스레드도 없다)
+    if (_port != 0 && !CreateListenSocket())
     {
         TransportPreListenCleanup();
         Platform::SocketCleanup();
@@ -227,7 +269,8 @@ bool CIOCPServer::Start()
     if (!CreateExtraListenSockets())
     {
         CloseExtraListenSockets();
-        Platform::CloseSocket(_listenSocket);
+        if (_listenSocket != INVALID_SOCKET)
+            Platform::CloseSocket(_listenSocket);
         _listenSocket = INVALID_SOCKET;
         TransportPreListenCleanup();
         Platform::SocketCleanup();
@@ -247,31 +290,35 @@ bool CIOCPServer::Start()
     // 시스템 타이머 해상도를 1ms로 설정 (Sleep, WaitForSingleObject 등 정밀도 향상)
     Platform::SetHighResolutionTimer(true);
 
-    // 타이밍 휠 생성 및 시작
-    _timingWheel = std::make_unique<CTimingWheel>();
-    if (!_timingWheel->Init(_maxClients, SESSION_TIMEOUT_SEC, TIMER_TICK_INTERVAL_MS))
+    // 타이밍 휠 생성 및 시작 — 쉬는 접속 끊기를 껐으면(0) 안 만든다
+    if (_idleTimeoutSec > 0)
     {
-        SLOG_ERROR("[TimingWheel] Init failed");
-        return false;
+        _timingWheel = std::make_unique<CTimingWheel>();
+        if (!_timingWheel->Init(_maxClients, _idleTimeoutSec, TIMER_TICK_INTERVAL_MS))
+        {
+            SLOG_ERROR("[TimingWheel] Init failed");
+            return false;
+        }
+        _timingWheel->Start(OnSessionTimeout, this);
+        SLOG_INFO("[Network] Idle timeout = {}s", _idleTimeoutSec);
     }
-    _timingWheel->Start(OnSessionTimeout, this);
+    else
+    {
+        SLOG_INFO("[Network] Idle timeout = off");
+    }
 
     // 완료 워커·송신 워커 기동 (팔별) — 워커가 읽는 설정은 기동 "전"에 확정된다.
     TransportStartWorkers();
 
-    // Accept 스레드 생성
-    _acceptThread = std::thread(&CIOCPServer::AcceptThread, this, _listenSocket, 0);
+    // Accept 스레드 생성 — 생성자 포트를 안 열었으면(0) 없다
+    if (_listenSocket != INVALID_SOCKET)
+        _acceptThread = std::thread(&CIOCPServer::AcceptThread, this, _listenSocket, 0);
+    else
+        SLOG_INFO("[Network] Constructor port = none (listeners {})", _extraListeners.size());
     for (ExtraListener& listener : _extraListeners)
         listener.thread = std::thread(&CIOCPServer::AcceptThread, this, listener.socket, listener.tag);
 
-    const char* modeName = "Unknown";
-    switch (_serverMode)
-    {
-    case ServerMode::GameCodiEchoTest:    modeName = "GameCodiEchoTest";    break;
-    case ServerMode::NetWorkLib_EchoTest: modeName = "NetWorkLib_EchoTest"; break;
-    case ServerMode::GameServer:          modeName = "GameServer";          break;
-    }
-    TransportLogStarted(modeName);
+    TransportLogStarted(_serverName.c_str());
     return true;
 }
 
@@ -331,6 +378,84 @@ bool CIOCPServer::CreateListenSocket()
     return _listenSocket != INVALID_SOCKET;
 }
 
+bool CIOCPServer::SetFramer(std::unique_ptr<CMessageFramer> framer)
+{
+    if (_running == TRUE)
+    {
+        SLOG_ERROR("SetFramer: Start 전에 불러야 한다");
+        return false;
+    }
+    if (!framer)
+    {
+        SLOG_ERROR("SetFramer: 부품이 비었다");
+        return false;
+    }
+    _framer = std::move(framer);
+    return true;
+}
+
+bool CIOCPServer::SetKeepAlive(uint32_t idleMs, uint32_t intervalMs, bool outboundToo)
+{
+    if (_running == TRUE)
+    {
+        SLOG_ERROR("SetKeepAlive: Start 전에 불러야 한다");
+        return false;
+    }
+    if ((idleMs == 0) != (intervalMs == 0))
+    {
+        SLOG_ERROR("SetKeepAlive: idle {}ms · interval {}ms — 둘 다 0(끄기)이거나 둘 다 0 보다 커야 한다", idleMs, intervalMs);
+        return false;
+    }
+    _keepAliveIdleMs = idleMs;
+    _keepAliveIntervalMs = intervalMs;
+    _keepAliveOutbound = outboundToo;
+    return true;
+}
+
+bool CIOCPServer::SetSessionBufferSizes(size_t recvBytes, size_t sendBytes)
+{
+    if (_running == TRUE)
+    {
+        SLOG_ERROR("SetSessionBufferSizes: Start 전에 불러야 한다");
+        return false;
+    }
+    if (recvBytes == 0 || sendBytes == 0)
+    {
+        SLOG_ERROR("SetSessionBufferSizes: recv {} · send {} — 0 은 안 된다", recvBytes, sendBytes);
+        return false;
+    }
+    _recvRingBytes = recvBytes;
+    _sendRingBytes = sendBytes;
+    return true;
+}
+
+bool CIOCPServer::SetIdleTimeoutSec(int sec)
+{
+    if (_running == TRUE)
+    {
+        SLOG_ERROR("SetIdleTimeoutSec: Start 전에 불러야 한다");
+        return false;
+    }
+    if (sec < 0 || sec > MAX_IDLE_TIMEOUT_SEC)
+    {
+        SLOG_ERROR("SetIdleTimeoutSec: {}초 — 0(끄기) ~ {}초", sec, MAX_IDLE_TIMEOUT_SEC);
+        return false;
+    }
+    _idleTimeoutSec = sec;
+    return true;
+}
+
+bool CIOCPServer::SetRecvSink(std::unique_ptr<CRecvSink> sink)
+{
+    if (_running == TRUE)
+    {
+        SLOG_ERROR("SetRecvSink: Start 전에 불러야 한다");
+        return false;
+    }
+    _recvSink = std::move(sink);   // nullptr 이면 이벤트 큐 길로 되돌린다
+    return true;
+}
+
 bool CIOCPServer::AddListener(const char* ip, int port, int tag)
 {
     if (_running == TRUE)
@@ -361,6 +486,16 @@ bool CIOCPServer::CreateExtraListenSockets()
         listener.socket = OpenListenSocket(listener.addrNetOrder, listener.port);
         if (listener.socket == INVALID_SOCKET)
             return false;
+
+        // 실제로 연 포트 — port 0 이면 OS 가 고른 값이다(GetListenerPort)
+        SOCKADDR_IN bound;
+        ZeroMemory(&bound, sizeof(bound));
+#ifdef _WIN32
+        int boundLen = sizeof(bound);
+#else
+        socklen_t boundLen = sizeof(bound);
+#endif
+        listener.boundPort = (getsockname(listener.socket, (SOCKADDR*)&bound, &boundLen) == 0) ? ntohs(bound.sin_port) : listener.port;
     }
     return true;
 }
@@ -377,7 +512,75 @@ void CIOCPServer::CloseExtraListenSockets()
     }
 }
 
-int64_t CIOCPServer::ConnectTo(const char* ip, int port, int tag)
+namespace
+{
+    // 붙기 한도 — 한도까지만 기다리고, 못 붙었으면 false. 붙었으면 한도 없는 길(막는 connect)과 같은 상태로 넘긴다
+    bool ConnectWithin(SOCKET socket, const SOCKADDR_IN& peer, uint32_t timeoutMs)
+    {
+#ifdef _WIN32
+        // 윈도우는 겹친 입출력 붙기(ConnectEx)를 이벤트로 기다린다. 막지 않음 전환 + select 는 RIO 소켓이 받지 않는다 —
+        //   REGISTERED_IO 플래그 소켓에 ioctlsocket(FIONBIO) = 10045 · select · WSAPoll = 10038(루프백 실측). ConnectEx 는 두 전송 다 된다
+        //   소켓은 아직 완료 포트에 안 묶여 있어(묶기는 ProcessAccept) 완료가 이벤트로만 온다
+        LPFN_CONNECTEX connectEx = nullptr;
+        GUID guid = WSAID_CONNECTEX;
+        DWORD bytes = 0;
+        if (WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid), &connectEx, sizeof(connectEx), &bytes, nullptr, nullptr) != 0
+            || connectEx == nullptr)
+            return false;
+        SOCKADDR_IN any;
+        ZeroMemory(&any, sizeof(any));
+        any.sin_family = AF_INET;   // ConnectEx 는 묶인 소켓만 받는다 — 막는 connect 가 몰래 하는 것과 같은 묶기(주소 아무거나 · 포트 OS)
+        if (bind(socket, reinterpret_cast<const SOCKADDR*>(&any), sizeof(any)) != 0)
+            return false;
+        WSAOVERLAPPED ov;
+        ZeroMemory(&ov, sizeof(ov));
+        ov.hEvent = WSACreateEvent();
+        if (ov.hEvent == WSA_INVALID_EVENT)
+            return false;
+        bool ok = (connectEx(socket, reinterpret_cast<const SOCKADDR*>(&peer), sizeof(peer), nullptr, 0, nullptr, &ov) == TRUE);
+        if (!ok && WSAGetLastError() == ERROR_IO_PENDING)
+        {
+            if (WaitForSingleObject(ov.hEvent, timeoutMs) != WAIT_OBJECT_0)
+                CancelIoEx(reinterpret_cast<HANDLE>(socket), &ov);   // 한도 넘음 — 거두고 아래에서 끝나기를 기다린다(ov 가 이 함수 스택이다)
+            DWORD flags = 0;
+            ok = (WSAGetOverlappedResult(socket, &ov, &bytes, TRUE, &flags) == TRUE);
+        }
+        WSACloseEvent(ov.hEvent);
+        // 붙은 소켓 문맥 갱신 — 없으면 shutdown · getpeername · getsockname 이 붙기 전 상태를 본다(ConnectEx 의 약속)
+        if (ok && setsockopt(socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0) != 0)
+            ok = false;
+        return ok;
+#else
+        const int flags = ::fcntl(socket, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(socket, F_SETFL, flags | O_NONBLOCK) != 0)
+            return false;
+        bool ok = (::connect(socket, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0);
+        if (!ok && errno == EINPROGRESS)
+        {
+            pollfd p{};
+            p.fd = socket;
+            p.events = POLLOUT;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            int ready = 0;
+            do
+            {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+                ready = ::poll(&p, 1, (left > 0) ? static_cast<int>(left) : 0);
+            } while (ready < 0 && errno == EINTR);   // 신호로 깬 것은 남은 한도만큼 다시 기다린다
+            if (ready > 0 && (p.revents & POLLOUT))
+            {
+                int err = 0;
+                socklen_t len = sizeof(err);
+                ok = (::getsockopt(socket, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0);
+            }
+        }
+        ::fcntl(socket, F_SETFL, flags);
+        return ok;
+#endif
+    }
+}
+
+int64_t CIOCPServer::ConnectTo(const char* ip, int port, int tag, uint32_t timeoutMs)
 {
     if (_running != TRUE)
         return 0;
@@ -403,7 +606,10 @@ int64_t CIOCPServer::ConnectTo(const char* ip, int port, int tag)
     peerAddr.sin_addr = addr;
     peerAddr.sin_port = htons(static_cast<uint16_t>(port));
 
-    if (connect(socket, (SOCKADDR*)&peerAddr, sizeof(peerAddr)) == SOCKET_ERROR)
+    const bool connected = (timeoutMs == 0)
+        ? (connect(socket, (SOCKADDR*)&peerAddr, sizeof(peerAddr)) != SOCKET_ERROR)
+        : ConnectWithin(socket, peerAddr, timeoutMs);
+    if (!connected)
     {
         // 상대가 아직 없는 것은 정상 상황이라 오류 로그를 남기지 않는다 — 재접속 쪽이 상태를 본다.
         Platform::CloseSocket(socket);
@@ -411,7 +617,7 @@ int64_t CIOCPServer::ConnectTo(const char* ip, int port, int tag)
     }
 
     SetSocketOptions(socket);
-    return ProcessAccept(socket, tag);
+    return ProcessAccept(socket, tag, peerAddr, true);
 }
 
 
@@ -593,13 +799,45 @@ void CIOCPServer::AcceptThread(SOCKET listenSocket, int tag)
         }
 
         SetSocketOptions(clientSocket);
-        ProcessAccept(clientSocket, tag);
+        ProcessAccept(clientSocket, tag, clientAddr, false);
     }
 }
 
 // 부르는 자리가 여럿이다 — 포트마다 도는 접속 받는 스레드와 ConnectTo를 부르는 스레드.
 //   안에서 쓰는 것(빈 인덱스 스택·고유 번호·지표·이벤트 큐·타이밍 휠 요청 큐)이 모두 여러 스레드에서 안전하다.
-int64_t CIOCPServer::ProcessAccept(SOCKET clientSocket, int tag)
+// 거절 알림 — 받은 것 넘길 곳이 있고 받은 접속일 때만. ConnectTo 는 0 을 돌려 알린다
+void CIOCPServer::NotifyRefused(int tag, RefuseReason reason, const SOCKADDR_IN& peer, bool outbound)
+{
+    if (!_recvSink || outbound)
+        return;
+    _recvSink->OnRefused(SinkRefused{ tag, reason, peer.sin_addr.s_addr, ntohs(peer.sin_port) });
+}
+
+void CIOCPServer::ApplyKeepAlive(SOCKET socket)
+{
+#ifdef _WIN32
+    // SO_KEEPALIVE 를 먼저 켜 두고 값을 준다 — 값 주기(SIO_KEEPALIVE_VALS)만으로도 켜지지만, 켜짐을 옵션으로 읽을 수 있게
+    BOOL on = TRUE;
+    setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof(on));
+    tcp_keepalive values{};
+    values.onoff = 1;
+    values.keepalivetime = _keepAliveIdleMs;
+    values.keepaliveinterval = _keepAliveIntervalMs;
+    DWORD returned = 0;
+    if (WSAIoctl(socket, SIO_KEEPALIVE_VALS, &values, sizeof(values), nullptr, 0, &returned, nullptr, nullptr) == 0)
+        _keepAliveOn.fetch_add(1, std::memory_order_relaxed);
+#else
+    const int on = 1;
+    const int idleSec = static_cast<int>((_keepAliveIdleMs + 999) / 1000);
+    const int gapSec = static_cast<int>((_keepAliveIntervalMs + 999) / 1000);
+    if (::setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) == 0
+        && ::setsockopt(socket, IPPROTO_TCP, TCP_KEEPIDLE, &idleSec, sizeof(idleSec)) == 0
+        && ::setsockopt(socket, IPPROTO_TCP, TCP_KEEPINTVL, &gapSec, sizeof(gapSec)) == 0)
+        _keepAliveOn.fetch_add(1, std::memory_order_relaxed);
+#endif
+}
+
+int64_t CIOCPServer::ProcessAccept(SOCKET clientSocket, int tag, const SOCKADDR_IN& peer, bool outbound)
 {
     // 과부하 차단 — 게임 스레드가 유입을 못 따라가면 새 접속을 받지 않는다.
     //   드롭(이동 패킷 유실)도 워커 정지(전 세션 수신 멎음)도 못 쓰니 남는 수단은 이것뿐이다.
@@ -610,6 +848,7 @@ int64_t CIOCPServer::ProcessAccept(SOCKET clientSocket, int tag)
     {
         _monitor._acceptRejectedByQueue.Inc();
         Platform::CloseSocket(clientSocket);
+        NotifyRefused(tag, RefuseReason::EventQueueBusy, peer, outbound);
         return 0;
     }
 
@@ -620,6 +859,7 @@ int64_t CIOCPServer::ProcessAccept(SOCKET clientSocket, int tag)
         LOG_ERROR_STREAM("[Error] Untagged session limit reached");
         _monitor._acceptFailed.Inc();
         Platform::CloseSocket(clientSocket);
+        NotifyRefused(tag, RefuseReason::UntaggedLimit, peer, outbound);
         return 0;
     }
 
@@ -630,6 +870,7 @@ int64_t CIOCPServer::ProcessAccept(SOCKET clientSocket, int tag)
         LOG_ERROR_STREAM("[Error] No free session index available");
         _monitor._acceptFailed.Inc();
         Platform::CloseSocket(clientSocket);
+        NotifyRefused(tag, RefuseReason::SessionTableFull, peer, outbound);
         return 0;
     }
 
@@ -638,6 +879,10 @@ int64_t CIOCPServer::ProcessAccept(SOCKET clientSocket, int tag)
 
     // SessionID 생성 [16bit Index][48bit UniqueID]
     int64_t sessionId = CSession::MakeSessionId(index, uniqueId);
+
+    // 살아 있음 확인(SetKeepAlive) — 세션 자리를 받은 접속에만(거절한 접속은 안 센다)
+    if (_keepAliveIdleMs > 0 && (!outbound || _keepAliveOutbound))
+        ApplyKeepAlive(clientSocket);
 
     // session 초기화. 사용가능한 상태가 됨
     _sessions[index]->Initialize(clientSocket, sessionId, tag);
@@ -663,20 +908,36 @@ int64_t CIOCPServer::ProcessAccept(SOCKET clientSocket, int tag)
         return 0;
     }
 
-    // 컨텐츠쪽 전달
-    switch (_serverMode)
+    // 컨텐츠쪽 전달 — 받은 것 넘길 곳이 있으면 이 스레드에서 바로, 없으면 이벤트 큐로
+    //   주소 칸은 넘길 곳이 있을 때만 채운다 — 이쪽 주소(getsockname)는 시스템 호출 하나라 큐 길에는 안 붙인다
+    if (_recvSink)
     {
-    case ServerMode::GameCodiEchoTest:
-    case ServerMode::NetWorkLib_EchoTest:
-        // 에코 모드: 컨텐츠 레이어 없음
-        break;
-    case ServerMode::GameServer:
-        PushNetworkEvent(NetworkEvent(NetworkEvent::Type::CONNECTED, sessionId, tag));
-        break;
+        SinkConnected info;
+        info.sessionId = sessionId;
+        info.tag = tag;
+        info.outbound = outbound;
+        info.peerIp = peer.sin_addr.s_addr;
+        info.peerPort = ntohs(peer.sin_port);
+        SOCKADDR_IN local;
+        ZeroMemory(&local, sizeof(local));
+#ifdef _WIN32
+        int localLen = sizeof(local);
+#else
+        socklen_t localLen = sizeof(local);
+#endif
+        if (getsockname(clientSocket, (SOCKADDR*)&local, &localLen) == 0)
+        {
+            info.localIp = local.sin_addr.s_addr;
+            info.localPort = ntohs(local.sin_port);
+        }
+        _recvSink->OnConnected(info);
     }
+    else
+        PushNetworkEvent(NetworkEvent(NetworkEvent::Type::CONNECTED, sessionId, tag));
 
-    // 타이밍 휠에 세션 등록 (타임아웃 카운트 시작)
-    _timingWheel->RequestRegister(CSession::ExtractIndex(sessionId), sessionId);
+    // 타이밍 휠에 세션 등록 (타임아웃 카운트 시작) — 껐으면 휠이 없다
+    if (_timingWheel)
+        _timingWheel->RequestRegister(CSession::ExtractIndex(sessionId), sessionId);
 
     // 첫 Recv 착수 (팔별) — Initialize의 IOCount=1이 이 IO의 ref. AcquireSession 불필요.
     TransportStartFirstRecv(_sessions[index].get(), clientSocket, sessionId);
@@ -693,8 +954,9 @@ void CIOCPServer::ProcessRecv(CSession* session, DWORD bytesTransferred)
     // 수신 바이트 지표 기록
     _monitor._recvBytes.Add(static_cast<LONG64>(bytesTransferred));
 
-    // 타이밍 휠 수명 갱신 (데이터 수신 = 세션 활성 상태)
-    _timingWheel->RequestRefresh(CSession::ExtractIndex(session->_sessionId), session->_sessionId);
+    // 타이밍 휠 수명 갱신 (데이터 수신 = 세션 활성 상태) — 껐으면 휠이 없다
+    if (_timingWheel)
+        _timingWheel->RequestRefresh(CSession::ExtractIndex(session->_sessionId), session->_sessionId);
 
     // 링버퍼 쓰기 포인터 이동
     // [불변식] PostRecv 게시량 = 게시 시점 freeSize이고, recv 1-pending이라 완료까지 freeSize가
@@ -713,76 +975,73 @@ void CIOCPServer::ProcessRecv(CSession* session, DWORD bytesTransferred)
 
 
 
-// ParsePackets: 링버퍼에서 완성된 패킷 추출 → CSerialBuffer에 적재
+// ParsePackets: 링버퍼에서 완성된 메시지 추출 → CSerialBuffer에 적재
+//   경계는 자르기 부품(_framer)이 정한다. 링의 바이트를 복사 없이 두 구간으로 보이고,
+//   부품이 알려 준 앞 deliver 바이트를 버퍼에 담은 뒤 링에서 consume 바이트를 지운다.
 void CIOCPServer::ParsePackets(CSession* session)
 {
-    // 특정 더미타입에 맞게 헤더사이즈 조정
-    const size_t headerSize = (_serverMode == ServerMode::GameCodiEchoTest)
-        ? sizeof(EchoMsgHeader)  // 2byte (size만, 페이로드 크기)
-        : sizeof(MsgHeader);     // 4byte (size + type, 전체 크기)
+    CRingBufferST& ring = session->_recvQ;
+    const size_t maxDeliver = _framer->MaxMessageSize();
 
     int64_t parsedPackets = 0;   // [계측 배치] per-packet 원자증가 → 종료 시 1회
     while (true)
     {
-        size_t dataSize = session->_recvQ.GetDataSize();
-
-        // 1. 헤더 크기 체크
-        if (dataSize < headerSize)
+        // 1. 읽을 데이터 두 구간 — 읽기 자리 ~ 링 끝 · 링 처음 ~ (감겼을 때만)
+        const size_t dataSize = ring.GetDataSize();
+        if (dataSize == 0)
         {
-            break; // 데이터 부족
+            break;
         }
+        const size_t directSize = ring.GetDirectReadSize();
+        const RecvSpan data{ ring.GetReadPtr(), directSize, ring.GetBufferStartPtr(), dataSize - directSize };
 
-        // 2. 헤더에서 size 필드 peek (size는 항상 첫 2byte)
-        // [불변식] 1번이 dataSize >= headerSize(2 또는 4)를 보장했고 요청은 2바이트뿐이다.
-        //   ※ 호출을 assert 안에 넣지 말 것 — packetSize를 채우는 부작용이다.
-        uint16_t packetSize = 0;
-        const size_t peekedSize = session->_recvQ.Peek(&packetSize, sizeof(uint16_t));
-        assert(peekedSize == sizeof(uint16_t));
-        (void)peekedSize;   // 릴리즈(NDEBUG) 미사용 경고 억제
-
-        // 3. 전체 패킷 크기 계산
-        // GameCodiEchoTest: size = 페이로드 크기 → 헤더 크기를 더해야 전체 크기
-        // 그 외: size = 전체 크기 (헤더 포함) → 그대로 사용
-        size_t totalPacketSize = (_serverMode == ServerMode::GameCodiEchoTest)
-            ? static_cast<size_t>(packetSize) + sizeof(EchoMsgHeader)
-            : static_cast<size_t>(packetSize);
-
-        // 4. 패킷 크기 검증
-        if (totalPacketSize < headerSize || totalPacketSize > MAX_PACKET_SIZE)
-        {
-            LOG_ERROR_STREAM("[Error] Invalid packet size: " << totalPacketSize
-                << " - SessionId: " << session->_sessionId);
-            _monitor._packetErrors.Inc();
-            if (parsedPackets != 0)
-                _monitor._recvPackets.Add(parsedPackets);
-            RequestDisconnectSession(session);
-            return;
-        }
-
-        // 5. 전체 패킷이 수신되었는지 확인
-        if (dataSize < totalPacketSize)
+        // 2. 메시지 하나의 경계
+        const FrameResult frame = _framer->Next(data);
+        if (frame.status == FrameStatus::NeedMore)
         {
             break; // 데이터 부족 - 다음 Recv 대기
         }
 
-        // 6. CSerialBuffer에 패킷 전체 적재 (헤더 포함)
-        CSerialBuffer* pMsg = CSerialBuffer::Alloc();
-        // [불변식] 5번이 dataSize >= totalPacketSize를 확인했고, 그 뒤 이 링을 소비하는 주체가 없다.
-        //   ※ 호출을 assert 안에 넣지 말 것 — 읽기 위치를 옮기는 부작용이다.
-        const size_t dequeuedSize = session->_recvQ.Dequeue(pMsg->GetWriteBufferPtr(), totalPacketSize);
-        assert(dequeuedSize == totalPacketSize);
-        (void)dequeuedSize;   // 릴리즈(NDEBUG) 미사용 경고 억제
+        // 3. 규약 위반 — 또는 부품이 약속을 어긴 결과(지울 양이 0 · 쌓인 것보다 큼 · 넘길 양이 지울 양이나 최대보다 큼).
+        //    뒤쪽은 그대로 따르면 버퍼 밖에 쓰거나(넘길 양) 같은 자리를 영영 돈다(지울 양) — 틀림과 같이 끊는다.
+        if (frame.status == FrameStatus::Invalid
+            || frame.consume == 0 || frame.consume > dataSize
+            || frame.deliver > frame.consume || frame.deliver > maxDeliver)
+        {
+            const size_t reported = (frame.status == FrameStatus::Invalid) ? frame.badSize : frame.deliver;
+            LOG_ERROR_STREAM("[Error] Invalid packet size: " << reported
+                << " - SessionId: " << session->_sessionId);
+            _monitor._packetErrors.Inc();
+            if (parsedPackets != 0)
+                _monitor._recvPackets.Add(parsedPackets);
+            session->MarkDisconnectReason(DisconnectReason::BadMessage);
+            RequestDisconnectSession(session);
+            return;
+        }
+
+        // 4. 넘길 앞부분을 CSerialBuffer에 적재 (길이 머리 규약은 머리째 · 줄은 CR LF 뺀 줄)
+        //   기본 버퍼에 안 들어가면 큰 버퍼 — 큰 버퍼는 자르기 부품 최대가 MAX_PACKET_SIZE 를 넘을 때만 나온다
+        CSerialBuffer* pMsg = (frame.deliver > MAX_PACKET_SIZE) ? CSerialBuffer::AllocLarge() : CSerialBuffer::Alloc();
+        data.CopyFront(pMsg->GetWriteBufferPtr(), frame.deliver);
         // [불변식] 적재는 항상 성공한다 — 실패 조건인 IsFull(size)는
         //   _DataSize + size > _BufferSize - HEADER_SIZE 인데, pMsg는 바로 위에서 Alloc한 것이라
-        //   _DataSize=0이고 _BufferSize=MSG_DEFAULT_SIZE(1460) 고정, totalPacketSize는 위 4번
-        //   검증에서 MAX_PACKET_SIZE(=MSG_DEFAULT_SIZE-HEADER_SIZE=1458) 이하가 보장된다
-        //   → 1458 > 1458 이 되어 성립할 수 없다.
-        //   이 세 상수의 관계가 다시 어긋나면(원래 Critical: 할당 밖 2B 침범) 여기서 먼저 터진다.
+        //   _DataSize=0이다. deliver 가 MAX_PACKET_SIZE(=MSG_DEFAULT_SIZE-HEADER_SIZE=1458) 이하면
+        //   _BufferSize=MSG_DEFAULT_SIZE(1460) → 1458 > 1458 이 되어 성립할 수 없고,
+        //   넘으면 _BufferSize=MSG_LARGE_SIZE(4098)인데 deliver 는 위 3번에서 부품 최대 이하,
+        //   부품 최대는 Start가 MAX_LARGE_PACKET_SIZE(4096) 이하로 확인했다 → 4096 > 4096 이 되어 성립할 수 없다.
+        //   이 상수들의 관계가 다시 어긋나면(원래 Critical: 할당 밖 2B 침범) 여기서 먼저 터진다.
         //   ※ 호출을 assert 안에 넣지 말 것 — 쓰기 위치를 실제로 옮기는 부작용이라, 릴리즈에서
         //     식째로 사라지면 _DataSize=0인 빈 버퍼가 상위로 흘러간다.
-        const int movedSize = pMsg->MoveWritePos(static_cast<int>(totalPacketSize));
-        assert(movedSize == static_cast<int>(totalPacketSize));
+        const int movedSize = pMsg->MoveWritePos(static_cast<int>(frame.deliver));
+        assert(movedSize == static_cast<int>(frame.deliver));
         (void)movedSize;   // 릴리즈(NDEBUG) 미사용 경고 억제
+
+        // 5. 링에서 지운다
+        // [불변식] 3번이 consume <= dataSize를 확인했고, 그 뒤 이 링을 소비하는 주체가 없다.
+        //   ※ 호출을 assert 안에 넣지 말 것 — 읽기 위치를 옮기는 부작용이다.
+        const size_t consumedSize = ring.Consume(frame.consume);
+        assert(consumedSize == frame.consume);
+        (void)consumedSize;   // 릴리즈(NDEBUG) 미사용 경고 억제
 
         // 수신 패킷 카운트 (지역 누적, 종료 시 1회 반영)
         ++parsedPackets;
@@ -791,24 +1050,17 @@ void CIOCPServer::ParsePackets(CSession* session)
         // Seal하면 operator>>/GetData가 차단되어 역직렬화 불가
         // 소유권 1은 Alloc()/Clear()에서 이미 확보됨(RefCount=1) → 여기서 AddRef 불필요
 
-        // 7. 컨텐츠쪽 전달 또는 처리
-        switch (_serverMode)
+        // 6. 컨텐츠쪽 전달 — 받은 것 넘길 곳이 있으면 이 워커에서 바로(ref 1 을 넘긴다),
+        //    없으면 이벤트 큐로(세션별 큐가 정해져 있으면 그리)
+        if (_recvSink)
         {
-        case ServerMode::GameCodiEchoTest:
-        case ServerMode::NetWorkLib_EchoTest:
-            EchoTestSend(session, pMsg);
-            break;
-        case ServerMode::GameServer:
+            _recvSink->OnReceived(SinkReceived{ session->_sessionId, session->_tag, pMsg });
+        }
+        else
         {
             ThreadSafeQueue<NetworkEvent>* target = session->_recvEventQueue.load(std::memory_order_acquire);
             PushNetworkEvent(NetworkEvent(NetworkEvent::Type::RECEIVED,
                 session->_sessionId, pMsg, session->_tag), target ? *target : _eventQueue);
-            break;
-        }
-        default:
-            // 알 수 없는 모드 — 어느 경로로도 소비되지 않으므로 소유권 회수 (누수 방어)
-            pMsg->SubRef();
-            break;
         }
 
     }
@@ -906,6 +1158,8 @@ void CIOCPServer::ProcessSend(CSession* session, DWORD bytesTransferred, int slo
         PostSend(session);
     }
 #endif
+
+    TryCloseAfterSend(session);   // 보낸 뒤 끊기를 걸었으면 — 이 완료로 다 빠졌나
 }
 
 #if !USE_LOCKFREE_SENDQ
@@ -1045,18 +1299,6 @@ void CIOCPServer::PostSend(CSession* session)
 }
 #endif // !USE_LOCKFREE_SENDQ
 
-void CIOCPServer::EchoTestSend(CSession* session, CSerialBuffer* pMsg)
-{
-    // 에코 테스트: 받은 패킷을 그대로 돌려보냄
-    // 송신 메트릭은 호출자(여기)가 집계 (RequestSendMsg는 enqueue 성공 여부만 반환)
-    const int dataSize = pMsg->GetDataSize();
-    if (RequestSendMsg(session->_sessionId, pMsg))
-    {
-        _monitor._sendPackets.Inc();
-        _monitor._sendEnqueuedBytes.Add(static_cast<LONG64>(dataSize));
-    }
-}
-
 // 게임 로직 레이어가 사용할 송신 인터페이스 (콘텐츠가 조립한 CSerialBuffer를 그대로 전달)
 //
 // 소유권 계약: 호출자는 RefCount >= 1인 pMsg를 넘긴다. 이 함수는 해당 1개 ref를 소비한다.
@@ -1087,6 +1329,7 @@ bool CIOCPServer::RequestSendMsg(int64_t sessionId, CSerialBuffer* pMsg, [[maybe
             << ", Depth: " << session->_sendQ.GetApproxSize());
         _monitor._sendQueueOverflow.Inc();
         pMsg->SubRef();
+        session->MarkDisconnectReason(DisconnectReason::SendOverflow);
         RequestDisconnectSession(session);
         IOCountDecrement(session);
         return false;
@@ -1098,6 +1341,7 @@ bool CIOCPServer::RequestSendMsg(int64_t sessionId, CSerialBuffer* pMsg, [[maybe
         LOG_ERROR_STREAM("[Error] Send queue enqueue failed - SessionId: " << sessionId);
         _monitor._sendQueueOverflow.Inc();
         pMsg->SubRef();
+        session->MarkDisconnectReason(DisconnectReason::SendOverflow);
         RequestDisconnectSession(session);
         IOCountDecrement(session);
         return false;
@@ -1111,6 +1355,7 @@ bool CIOCPServer::RequestSendMsg(int64_t sessionId, CSerialBuffer* pMsg, [[maybe
             << ", Requested: " << dataSize << ", Enqueued: " << enqueued);
         _monitor._sendQueueOverflow.Inc();
         pMsg->SubRef();
+        session->MarkDisconnectReason(DisconnectReason::SendOverflow);
         RequestDisconnectSession(session);
         IOCountDecrement(session);
         return false;
@@ -1163,6 +1408,7 @@ bool CIOCPServer::RequestSendRaw(CSendBatch& batch, int64_t sessionId, const cha
         LOG_ERROR_STREAM("[Error] Send buffer overflow (digest) - SessionId: " << sessionId
             << ", Requested: " << size << ", Enqueued: " << enqueued);
         _monitor._sendQueueOverflow.Inc();
+        session->MarkDisconnectReason(DisconnectReason::SendOverflow);
         RequestDisconnectSession(session);
         IOCountDecrement(session);
         return false;
@@ -1229,11 +1475,6 @@ void CIOCPServer::PushNetworkEvent(NetworkEvent&& event, ThreadSafeQueue<Network
 bool CIOCPServer::PopNetworkEvent(NetworkEvent& event)
 {
     return _eventQueue.TryPop(event);
-}
-
-ServerMode CIOCPServer::GetServerMode() const
-{
-    return _serverMode;
 }
 
 // 순수 종료 유도 — releaseFlag 설정 + pending IO 완료 유도로 IOCount 0 수렴을 이끈다.
@@ -1321,18 +1562,21 @@ void CIOCPServer::ReleaseSession(CSession* session)
     // 서버 종료 중(_running==false)에는 알림 생략.
     if (sessionId != 0 && _running == TRUE)
     {
-        switch (_serverMode)
+        if (_recvSink)
         {
-        case ServerMode::GameServer:
-            PushNetworkEvent(NetworkEvent(NetworkEvent::Type::DISCONNECTED, sessionId, tag));
-            break;
-        default:
-            break;
+            // 아무 표식 없이 끊겼으면 입출력 실패다(상대의 강제 끊기 · 보내기 실패 · 종료 유도의 취소 완료)
+            const uint8_t mark = session->_disconnectReason.load(std::memory_order_acquire);
+            const DisconnectReason reason = (mark == CSession::DISCONNECT_REASON_UNSET)
+                ? DisconnectReason::IoError : static_cast<DisconnectReason>(mark);
+            _recvSink->OnDisconnected(SinkDisconnected{ sessionId, tag, reason });
         }
+        else
+            PushNetworkEvent(NetworkEvent(NetworkEvent::Type::DISCONNECTED, sessionId, tag));
     }
 
-    // 타이밍 휠에서 세션 제거 (이중 만료 방지)
-    _timingWheel->RequestUnregister(CSession::ExtractIndex(sessionId), sessionId);
+    // 타이밍 휠에서 세션 제거 (이중 만료 방지) — 껐으면 휠이 없다
+    if (_timingWheel)
+        _timingWheel->RequestUnregister(CSession::ExtractIndex(sessionId), sessionId);
 
     // Disconnect 시 SendQ 잔여 바이트를 discard 카운터에 적산 (체류량 보정)
     // IOCount==0 단일 스레드 호출이므로 SendQ 경합 없음
@@ -1371,6 +1615,72 @@ void CIOCPServer::ReleaseSession(CSession* session)
 
 bool CIOCPServer::RequestDisconnectSession(int64_t sessionId)
 {
+    return RequestDisconnectSession(sessionId, DisconnectReason::LocalRequest);
+}
+
+bool CIOCPServer::RequestDisconnectAfterSend(int64_t sessionId)
+{
+    // Session ABA 검증 (3-step) — RequestDisconnectSession 과 같다
+    auto session = FindSession(sessionId);
+    if (!session)
+        return false;
+    if (!AcquireSession(session))
+        return false;
+    if (session->_sessionId != sessionId)
+    {
+        IOCountDecrement(session);
+        return false;
+    }
+
+    // 표식을 먼저 — 그 뒤에 오는 완료(ProcessSend) · 보내기(EpollSendSession)가 다 빠졌는지 본다
+    session->_closeAfterSend.store(true, std::memory_order_release);
+    TransportKickAfterSend(session, sessionId);
+    IOCountDecrement(session);
+    return true;
+}
+
+bool CIOCPServer::SendDrained(CSession* session)
+{
+#if USE_LOCKFREE_SENDQ
+    // 큐가 비었고 제출 중인 묶음이 없다(완료가 _sendSubmitBusy 를 내린다)
+    return session->_sendQ.IsEmpty() && session->_sendSubmitBusy == FALSE;
+#else
+    // 링의 읽기 위치는 보내기가 끝나야 민다(IOCP · RIO 는 완료 때 · epoll 은 writev 직후) — 비었으면 걸린 보내기도 없다
+    return session->_sendQ.GetDataSize() == 0;
+#endif
+}
+
+void CIOCPServer::TryCloseAfterSend(CSession* session)
+{
+    if (!session->_closeAfterSend.load(std::memory_order_acquire) || session->_disconnecting == TRUE)
+        return;
+    if (!SendDrained(session))
+        return;
+    if (session->_closeAfterSendFired.exchange(true, std::memory_order_acq_rel))
+        return;   // 완료 쪽과 부른 쪽이 같이 「다 빠짐」을 봤다 — 한 번만
+
+    // 이 소켓만 LINGER 를 끈다 — 닫을 때 커널에 남은 것을 마저 보내고 FIN 으로 끝나게(SetSocketOptions 의 {1, 0} 은 RST)
+    //   LINGER 끄기와 shutdown 을 둘 다 한다 — 루프백 실측: 윈도우는 shutdown 뒤면 {1, 0} 으로 닫아도 남은 것이 다 가고 FIN 으로 끝나지만,
+    //   리눅스는 shutdown 뒤에도 {1, 0} 으로 닫으면 커널에 남은 것을 버리고 RST 를 보낸다(받기 버퍼 4,096 상대 · 60,000 바이트 중 4,096 만 닿음)
+    const SOCKET socket = session->_socket;
+    if (socket != INVALID_SOCKET)
+    {
+        LINGER graceful;
+        graceful.l_onoff = 0;
+        graceful.l_linger = 0;
+        setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<char*>(&graceful), sizeof(graceful));
+#ifdef _WIN32
+        shutdown(socket, SD_SEND);
+#else
+        ::shutdown(socket, SHUT_WR);
+#endif
+    }
+    session->MarkDisconnectReason(DisconnectReason::AfterSend);
+    RequestDisconnectSession(session);
+}
+
+bool CIOCPServer::RequestDisconnectSession(int64_t sessionId, DisconnectReason reason)
+{
     // Session ABA 검증 (3-step)
     // Step 1: index로 세션 조회 + sessionId 일치 확인
     auto session = FindSession(sessionId);
@@ -1388,6 +1698,7 @@ bool CIOCPServer::RequestDisconnectSession(int64_t sessionId)
         return false;
     }
 
+    session->MarkDisconnectReason(reason);   // pin · 번호 확인 뒤 — 다시 쓰인 자리의 새 세션에 적지 않게
     const bool disconnected = RequestDisconnectSession(session);
     IOCountDecrement(session);
     return disconnected;
@@ -1399,7 +1710,7 @@ void CIOCPServer::OnSessionTimeout(void* context, int64_t sessionId)
 {
     auto* server = static_cast<CIOCPServer*>(context);
     server->_monitor._sessionTimedOut.Inc();
-    server->RequestDisconnectSession(sessionId);
+    server->RequestDisconnectSession(sessionId, DisconnectReason::IdleTimeout);
 }
 
 // 여러 스레드에서 접근가능 — ref를 잡지 않으므로 반환된 포인터는 잠정적이다.

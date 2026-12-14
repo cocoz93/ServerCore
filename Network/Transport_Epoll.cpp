@@ -54,9 +54,9 @@ namespace
 bool CIOCPServer::TransportInitSessionBuffer(CSession* session)
 {
 #if USE_LOCKFREE_SENDQ
-    return session->_recvQ.Init() && session->_sendQ.Init(256);
+    return session->_recvQ.Init(_recvRingBytes) && session->_sendQ.Init(256);
 #else
-    return session->_recvQ.Init() && session->_sendQ.Init();
+    return session->_recvQ.Init(_recvRingBytes) && session->_sendQ.Init(_sendRingBytes);   // SetSessionBufferSizes
 #endif
 }
 
@@ -102,10 +102,10 @@ void CIOCPServer::TransportStartWorkers()
 }
 
 // 기동 완료 로그 — 스모크가 이 문구로 팔(arm)을 판정한다.
-void CIOCPServer::TransportLogStarted(const char* modeName) const
+void CIOCPServer::TransportLogStarted(const char* serverName) const
 {
     SLOG_INFO("[Network] Server started — epoll workers={} (affinity cores={}, Mode: {})",
-              _workerThreadCount, _coreCount, modeName);
+              _workerThreadCount, _coreCount, serverName);
 }
 
 // IOCount 드레인 "전" 정지 — 4-G에서 송신 워커가 생기면 여기서 멈춘다.
@@ -297,6 +297,8 @@ void CIOCPServer::EpollSendSession(CSession* session)
     //   PostSend(needDisconnect 먼저 → IOCountDecrement 나중)와 같은 순서로 통일한다.
     if (disconnect)
         RequestDisconnectSession(session);
+    else
+        TryCloseAfterSend(session);   // 보낸 뒤 끊기를 걸었으면 — 이 바퀴로 다 빠졌나(남았으면 EPOLLOUT 바퀴가 다시 본다)
 
     IOCountDecrement(session);
 }
@@ -321,6 +323,13 @@ void CIOCPServer::EpollUpdateWriteInterest(CSession* session, bool wantWrite)
 
 // SendFlush::Immediate — 호출 스레드에서 곧바로 내보낸다.
 void CIOCPServer::TransportSendImmediate(CSession* session, int64_t sessionId)
+{
+    (void)sessionId;
+    EpollSendSession(session);
+}
+
+// 보낸 뒤 끊기 — writev 가 바로 끝나는 모델이라 보내기 한 바퀴의 끝(EpollSendSession)이 다 빠졌는지 본다
+void CIOCPServer::TransportKickAfterSend(CSession* session, int64_t sessionId)
 {
     (void)sessionId;
     EpollSendSession(session);
@@ -481,6 +490,7 @@ void CIOCPServer::EpollHandleReadable(CSession* session)
 
         if (n == 0)
         {
+            session->MarkDisconnectReason(DisconnectReason::PeerClosed);
             RequestDisconnectSession(session);      // 상대의 우아한 종료(FIN)
             break;
         }

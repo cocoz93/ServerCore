@@ -24,13 +24,14 @@
 #include <RingBuffer.h>
 #include "SerialBuffer.h"
 #include "NetHeader.h"   // 와이어 헤더만 — 게임 패킷 정의(Protocol.h)는 보지 않는다
+#include "MessageFramer.h"   // 받은 바이트를 메시지로 자르는 부품 (ParsePackets 가 부른다)
+#include "RecvSink.h"        // 받은 것 넘길 곳 — 접속 · 받음 · 끊김 알림 (없으면 이벤트 큐)
 #include "LockFreeConfig.h"      // 락프리 스택/큐 (형제 저장소 MyGit\LockFree 참조)
 #if USE_RIO_TRANSPORT
 #include "RioApi.h"      // RIO 함수 테이블 + 등록 슬랩 (전송 교체 경로 전용)
 #endif
 #include "TimingWheel.h"
 #include "MonitorManager.h"
-#include "Common.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -39,6 +40,8 @@
 //   GetWriteBufferPtr()이 _Buff+2를 돌려준다 → 가용은 1458B.
 //   여기에 1460을 두면 ParsePackets의 Dequeue가 할당 밖 2B를 침범한다.
 constexpr size_t MAX_PACKET_SIZE = MSG_DEFAULT_SIZE - HEADER_SIZE;  // 1458B
+// 큰 버퍼 하나에 담기는 최대 — 받은 메시지가 MAX_PACKET_SIZE 를 넘으면 큰 풀에 담는다. 자르기 부품 최대의 상한
+constexpr size_t MAX_LARGE_PACKET_SIZE = MSG_LARGE_SIZE - HEADER_SIZE;  // 4096B
 constexpr size_t MIN_PACKET_SIZE = sizeof(EchoMsgHeader);  // 최소 패킷 크기 (가장 작은 헤더 기준)
 
 // I/O 작업 종류
@@ -105,6 +108,18 @@ public:
     volatile SOCKET _socket;
     volatile int64_t _sessionId;    // Initialize에서 설정, IOCount>0 동안 유효
     int _tag = 0;                   // 구분 값 — 어느 포트로 온 연결인가. 0 = 생성자 포트. Initialize에서 정하고 세션이 끝날 때까지 안 바뀐다
+    // 끊긴 까닭 — 먼저 적은 하나만 남는다(MarkDisconnectReason). Initialize에서 「아직 없음」으로 되돌리고 ReleaseSession이 읽는다.
+    //   끊는 자리마다 한 번 쓰고 마는 칸이라 _tag 옆에 둔다(입출력마다 바뀌는 칸이 아니다)
+    static constexpr uint8_t DISCONNECT_REASON_UNSET = 0xFF;
+    std::atomic<uint8_t> _disconnectReason{ DISCONNECT_REASON_UNSET };
+    // 보낸 뒤 끊기 — 걸면(RequestDisconnectAfterSend) 보내기가 다 빠지는 자리마다 끊을지 본다. 끊기는 한 번만(Fired)
+    std::atomic<bool> _closeAfterSend{ false };
+    std::atomic<bool> _closeAfterSendFired{ false };
+    void MarkDisconnectReason(DisconnectReason reason)
+    {
+        uint8_t expected = DISCONNECT_REASON_UNSET;
+        _disconnectReason.compare_exchange_strong(expected, static_cast<uint8_t>(reason), std::memory_order_relaxed);
+    }
     // [다중 pending 송신] 1-pending 시절의 _sending 하나를 두 역할로 나눈 것 —
     //   _sendSubmitBusy : 제출 구간만 잠근다(세그먼트 계산~제출 호출). 제출자가 둘인 IOCP 팔
     //                     (송신 워커 + 완료 워커의 이어보내기)에서 제출 순서=와이어 순서를 지킨다.
@@ -337,7 +352,9 @@ class CSendBatch
 class CIOCPServer
 {
 public:
-    explicit CIOCPServer(int port, int maxClients, ServerMode mode,
+    // serverName = 기동 로그에 싣는 이름 — 쓰는 쪽이 정한다(이 라이브러리는 서버 종류를 모른다)
+    //   port 0 = 생성자 포트를 열지 않는다(듣기 없음) — 붙기만 하는 서버(ConnectTo)나 듣기를 모두 AddListener 로 주는 서버
+    explicit CIOCPServer(int port, int maxClients, const char* serverName,
                         CMonitorManager& monitor, int workerThreads = 0, int sendWorkers = 0,
                         int rioWorkers = 0, int completionBatch = 0, int sendDepth = 1);
     virtual ~CIOCPServer();
@@ -346,18 +363,58 @@ public:
     //   ip   = 접속을 기다릴 주소. 이 주소로 온 접속만 받는다 (생성자 포트는 지금처럼 모든 주소)
     //   tag  = 이 포트로 온 세션의 구분 값. 이벤트마다 실려 나가므로 받는 쪽이 처리표를 고를 수 있다
     // 반환: 주소가 틀렸거나 이미 Start했으면 false. bind·listen 실패는 Start가 false를 돌린다.
+    //   port 0 = OS 가 빈 포트를 고른다 — 고른 포트는 Start 뒤 GetListenerPort 로 읽는다
     bool AddListener(const char* ip, int port, int tag);
+
+    // AddListener 로 연 i 번째 포트(부른 차례 · 0 부터)의 실제 포트. Start 가 성공한 뒤에 읽는다. 없거나 아직 안 열었으면 0
+    int GetListenerPort(size_t i) const { return (i < _extraListeners.size()) ? _extraListeners[i].boundPort : 0; }
 
     // 다른 서버에 접속해, 받은 접속과 같은 경로로 세션에 등록한다. Start 뒤에 부른다.
     //   연결되거나 실패할 때까지 막히므로 틱을 도는 스레드에서 부르지 말 것.
     //   ShutdownServer 전에 이 함수를 부르는 스레드를 먼저 멈출 것 (종료 중 세션 표를 건드리지 않게).
+    //   timeoutMs = 붙기 한도(0 = OS 가 정한 한도 그대로). 한도 안에 못 붙으면 0 — 닿지 않는 주소에서 OS 한도만큼 막히지 않게
     // 반환: 세션 번호. 실패하면 0
-    int64_t ConnectTo(const char* ip, int port, int tag);
+    int64_t ConnectTo(const char* ip, int port, int tag, uint32_t timeoutMs = 0);
 
     // 구분 값 0 세션의 상한 (0 = 끄기). Start 전에 설정할 것.
     //   세션 표 크기는 생성자 값 그대로다 — 호출자가 생성자에 「정원 + 여유」를, 여기에 정원을 넘긴다.
     //   표를 코어 안에서 몰래 키우지 않는 까닭: 호출자가 같은 세션 색인으로 자기 표를 만들기 때문이다.
     void SetUntaggedSessionLimit(int limit) { _untaggedSessionLimit = (limit > 0) ? limit : 0; }
+
+    // 받은 바이트를 메시지로 자르는 부품을 고른다. Start 전에 부른다. 안 부르면 전체 길이 머리(CTotalLengthFramer).
+    //   부품은 상태가 없어 모든 세션 · 워커가 하나를 같이 쓴다(MessageFramer.h).
+    //   부품의 최대(MaxMessageSize)를 담을 버퍼가 없으면 Start 가 false 를 돌린다.
+    // 반환: nullptr 이거나 이미 Start 했으면 false
+    bool SetFramer(std::unique_ptr<CMessageFramer> framer);
+
+    // 받은 것 넘길 곳을 고른다. Start 전에 부른다. 안 부르거나 nullptr 이면 이벤트 큐(PopNetworkEvent · SetSessionRecvQueue).
+    //   주면 접속 · 받음 · 끊김을 그 일이 난 스레드에서 바로 부른다 — 이벤트 큐에는 아무것도 안 들어간다 · 세션별 큐(SetSessionRecvQueue)를 정해도 안 쓴다(RecvSink.h).
+    // 반환: 이미 Start 했으면 false
+    bool SetRecvSink(std::unique_ptr<CRecvSink> sink);
+
+    // 쉬는 접속 끊기 — 이 초 동안 받은 바이트가 없으면 끊는다(0 = 끄기). Start 전에 부른다. 안 부르면 60초.
+    //   받은 바이트만 시계를 되돌린다(보내기는 안 센다). 1초 단위라 끊기는 때는 설정 초 ~ 설정 초 + 1초(TimingWheel.h Init).
+    //   상한 MAX_IDLE_TIMEOUT_SEC — 휠이 1초마다 슬롯을 하나 잡아 긴 값은 메모리만 먹는다. 더 오래 쉬어도 되는 연결이면 0.
+    // 반환: 0 ~ 상한 밖이거나 이미 Start 했으면 false
+    bool SetIdleTimeoutSec(int sec);
+    static constexpr int MAX_IDLE_TIMEOUT_SEC = 3600;
+
+    // TCP 살아 있음 확인 — 조용한 접속에 idleMs 뒤부터 intervalMs 간격으로 빈 확인을 보내, 죽은 상대를 끊김으로 알게 한다. Start 전에 부른다. 안 부르면 끔.
+    //   받은 접속에 켠다 · outboundToo 면 ConnectTo 로 건 접속에도. 켜기에 실패해도 접속은 그대로 둔다 — 켠 수는 GetKeepAliveOnCount.
+    //   쉬는 접속 끊기(SetIdleTimeoutSec)와 다르다 — 그쪽은 받은 바이트가 없으면 끊고, 이쪽은 상대가 살아 있으면 안 끊는다(빈 확인에 상대 커널이 답한다).
+    //   리눅스는 초 단위라 올려 맞춘다(TCP_KEEPIDLE · TCP_KEEPINTVL) · 확인 횟수는 OS 기본
+    // 반환: 한쪽만 0 이거나 이미 Start 했으면 false (둘 다 0 = 끄기)
+    bool SetKeepAlive(uint32_t idleMs, uint32_t intervalMs, bool outboundToo = false);
+    uint64_t GetKeepAliveOnCount() const { return _keepAliveOn.load(std::memory_order_relaxed); }
+
+    // 세션 링 크기(바이트) — 받기 · 보내기. Start 전에 부른다. 안 부르면 둘 다 DEFAULT_SESSION_RING_BYTES.
+    //   링은 Start 때 세션 표 크기만큼 미리 잡는다 — 표 크기 × (받기 + 보내기) 가 그대로 메모리다.
+    //   받기 링은 자르기 부품 최대(MaxMessageSize)보다 커야 한다(링은 크기 − 1 까지 담는다) — 아니면 Start 가 false.
+    //   보내기 링에 다 안 들어가면 그 접속을 끊는다(끊긴 까닭 SendOverflow) — 한 접속에 한 번에 내는 최대보다 크게 잡는다.
+    //   RIO 팔은 등록 슬랩 상수를 쓰고 이 값을 안 쓴다 · 락프리 보내기 큐(USE_LOCKFREE_SENDQ)는 보내기 값을 안 쓴다
+    // 반환: 0 이거나 이미 Start 했으면 false
+    bool SetSessionBufferSizes(size_t recvBytes, size_t sendBytes);
+    static constexpr size_t DEFAULT_SESSION_RING_BYTES = 65535;
 
     bool Start();
     void ShutdownServer();
@@ -380,7 +437,16 @@ public:
     // 게임 스레드가 여럿일 때 — 부르는 스레드 자기 묶음에 쌓는다. 틱 끝에 같은 묶음으로 FlushPendingSends를 부를 것.
     bool RequestSendRaw(CSendBatch& batch, int64_t sessionId, const char* data, int size);
 
+    // 쓰는 쪽이 끊는다 — 끊긴 까닭은 LocalRequest(다른 까닭이 먼저 적혔으면 그것)
     bool RequestDisconnectSession(int64_t sessionId);
+
+    // 보낸 뒤 끊기 — 이 세션에 이미 넣은 보내기가 다 나간 뒤 끊는다. 아무 스레드나 불러도 된다.
+    //   보내기 링이 비고 걸린 보내기가 0 이 되면 그 소켓만 LINGER 를 끄고 보내기 쪽을 닫은 뒤(shutdown) 끊는다 —
+    //   다른 끊기는 LINGER {1, 0} 이라 강제 끊기(RST)로 아직 못 보낸 것을 버린다(SetSocketOptions).
+    //   끊긴 까닭은 AfterSend. 부른 뒤에 넣은 보내기는 안 갈 수 있다.
+    //   상대가 안 읽어 보내기가 안 빠지면 안 끊긴다 — 시한이 필요하면 쓰는 쪽이 RequestDisconnectSession 을 부른다.
+    // 반환: 세션이 이미 없으면 false
+    bool RequestDisconnectAfterSend(int64_t sessionId);
 
     // [coalescing] 게임 루프가 틱 끝에 1회 호출 — 이번 틱에 enqueue된 세션을 한 번에 flush (게임 스레드 단독)
     void FlushPendingSends();
@@ -409,17 +475,17 @@ public:
     // 이벤트 큐 과부하 시 신규 accept를 거절할 임계 (0=끄기). Start 전에 설정할 것.
     void SetEventQueueAcceptLimit(int limit) { _eventQueueAcceptLimit = (limit > 0) ? limit : 0; }
 
-    // 서버 모드 가져오기
-    ServerMode GetServerMode() const;
-
     // 내부에서 사용할 함수
 private:
     bool RequestDisconnectSession(CSession* session);
+    bool RequestDisconnectSession(int64_t sessionId, DisconnectReason reason);   // 세션 번호를 확인한 뒤 까닭을 적고 끊는다
+    // 보낸 뒤 끊기를 건 세션이고 보내기가 다 빠졌으면 끊는다. pin(또는 이 세션의 걸린 입출력 ref)을 쥔 채 부른다
+    void TryCloseAfterSend(CSession* session);
+    static bool SendDrained(CSession* session);   // 보내기 링이 비었고 걸린 보내기가 없다
+    void TransportKickAfterSend(CSession* session, int64_t sessionId);   // 팔별 — 링에 남은 것을 보내게 하고 다 빠졌는지 보게 한다
     void ReleaseSession(CSession* session);
 
 private:
-
-    void EchoTestSend(CSession* session, CSerialBuffer* pMsg);
 
     // 게임 로직으로 이벤트 전달 (QUEUE_BASED 모드용)
     void PushNetworkEvent(NetworkEvent&& event);
@@ -458,7 +524,10 @@ private:
     bool BindIOCP(SOCKET socket, ULONG_PTR completionKey);
 #endif
 
-    int64_t ProcessAccept(SOCKET clientSocket, int tag);   // 반환: 세션 번호. 거절하면 0
+    // peer = 상대 주소(accept 의 주소 칸 · ConnectTo 가 건 주소) · outbound = ConnectTo 로 건 접속
+    int64_t ProcessAccept(SOCKET clientSocket, int tag, const SOCKADDR_IN& peer, bool outbound);   // 반환: 세션 번호. 거절하면 0
+    void NotifyRefused(int tag, RefuseReason reason, const SOCKADDR_IN& peer, bool outbound);      // 받은 것 넘길 곳에 거절 알림(받은 접속만)
+    void ApplyKeepAlive(SOCKET socket);   // 살아 있음 확인 켜기(SetKeepAlive 값) — 성공하면 _keepAliveOn 을 올린다
     void ProcessRecv(CSession* session, DWORD bytesTransferred);
     // slot = 이 완료가 쓴 in-flight 슬롯 (IOCP는 OverlappedEx.slot, RIO는 RequestContext에서 얻는다)
     void ProcessSend(CSession* session, DWORD bytesTransferred, int slot);
@@ -490,7 +559,7 @@ private:
     bool  TransportPostListen();                           // 리슨 소켓 "후" 준비 (RIO: 테이블·슬랩·CQ)
     uint32_t TransportListenFlags() const;                 // 소켓 생성 플래그 (RIO: REGISTERED_IO 추가)
     void  TransportStartWorkers();                         // 완료 워커·송신 워커 기동
-    void  TransportLogStarted(const char* modeName) const; // 기동 로그 (스모크가 이 문구로 팔 판정)
+    void  TransportLogStarted(const char* serverName) const; // 기동 로그 (스모크가 이 문구로 팔 판정)
     void  TransportStopBeforeDrain();                      // IOCount 드레인 "전" 정지 (IOCP: 송신 워커)
     void  TransportStopAfterDrain();                       // IOCount 드레인 "후" 정지 (워커 join·자원 해제)
     bool  TransportAttachSession(CSession* session, Platform::NetSocket clientSocket);   // 완료 통지 연결 (IOCP: BindIOCP)
@@ -510,7 +579,9 @@ private:
 private:
     int _port;
     int _maxClients;
-    ServerMode _serverMode;
+    std::string _serverName;                   // 기동 로그 이름 — 쓰는 쪽이 생성자로 준다
+    std::unique_ptr<CMessageFramer> _framer;   // 받은 바이트 자르기 — 생성자가 기본을 넣고 SetFramer 가 바꾼다 · Start 뒤 불변
+    std::unique_ptr<CRecvSink> _recvSink;      // 받은 것 넘길 곳 — 없으면 이벤트 큐 · SetRecvSink 가 정한다 · Start 뒤 불변
     int _configuredWorkers;   // INI 지정 워커 수 (0=affinity 코어 수로 자동 산정)
     int _configuredSendWorkers;   // INI 지정 송신 워커 수 (0/1=단일)
     int _configuredRioWorkers;    // INI 지정 RIO 워커 수 (0=자동 2, RIO 빌드 전용)
@@ -546,12 +617,20 @@ private:
     {
         uint32_t    addrNetOrder = 0;   // 접속을 기다릴 주소 (네트워크 바이트 순서)
         int         port = 0;
+        int         boundPort = 0;      // 실제로 연 포트 — port 0 이면 OS 가 고른 값(Start 가 채운다)
         int         tag = 0;
         SOCKET      socket = INVALID_SOCKET;
         std::thread thread;
     };
     std::vector<ExtraListener> _extraListeners;
     int _untaggedSessionLimit = 0;      // 구분 값 0 세션 상한 (0=끄기). 설정은 기동 전 1회, 이후 읽기 전용
+    // 살아 있음 확인(SetKeepAlive) · 세션 링 크기(SetSessionBufferSizes) — 기동 전 1회, 이후 읽기 전용
+    uint32_t _keepAliveIdleMs = 0;      // 0 = 끔
+    uint32_t _keepAliveIntervalMs = 0;
+    bool _keepAliveOutbound = false;    // ConnectTo 로 건 접속에도 켜나
+    std::atomic<uint64_t> _keepAliveOn{ 0 };   // 켜기에 성공한 소켓 수 — 접속 받는 스레드 · ConnectTo 부른 스레드가 올린다
+    size_t _recvRingBytes = DEFAULT_SESSION_RING_BYTES;
+    size_t _sendRingBytes = DEFAULT_SESSION_RING_BYTES;
 
     std::vector<std::unique_ptr<CSession>> _sessions;  // Index 기반 접근가능
     LockFree::CLockFreeStack<uint16_t> _availableIndices;  // 재사용 가능한 인덱스 스택
@@ -624,9 +703,10 @@ private:
     // 이 큐가 이 길이를 넘으면 신규 accept를 거절한다 (0=끄기). 설정은 기동 전 1회, 이후 읽기 전용.
     int _eventQueueAcceptLimit = 0;
 
-    // 세션 무활동 타임아웃 (타이밍 휠)
-    static constexpr int SESSION_TIMEOUT_SEC = 60;
+    // 세션 무활동 타임아웃 (타이밍 휠) — 0 이면 휠을 안 만든다(_timingWheel == nullptr)
+    static constexpr int DEFAULT_IDLE_TIMEOUT_SEC = 60;
     static constexpr int TIMER_TICK_INTERVAL_MS = 1000;
+    int _idleTimeoutSec = DEFAULT_IDLE_TIMEOUT_SEC;   // SetIdleTimeoutSec 가 정한다 · Start 뒤 불변
     std::unique_ptr<CTimingWheel> _timingWheel;
 
     static void OnSessionTimeout(void* context, int64_t sessionId);

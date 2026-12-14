@@ -23,9 +23,9 @@
 bool CIOCPServer::TransportInitSessionBuffer(CSession* session)
 {
 #if USE_LOCKFREE_SENDQ
-    return session->_recvQ.Init() && session->_sendQ.Init(256);
+    return session->_recvQ.Init(_recvRingBytes) && session->_sendQ.Init(256);
 #else
-    return session->_recvQ.Init() && session->_sendQ.Init();
+    return session->_recvQ.Init(_recvRingBytes) && session->_sendQ.Init(_sendRingBytes);   // SetSessionBufferSizes
 #endif
 }
 
@@ -102,10 +102,10 @@ void CIOCPServer::TransportStartWorkers()
 }
 
 // 기동 완료 로그 — 스모크가 이 문구로 팔(arm)을 판정한다 (변경 시 RIO\echo-smoke.ps1 동반 수정).
-void CIOCPServer::TransportLogStarted(const char* modeName) const
+void CIOCPServer::TransportLogStarted(const char* serverName) const
 {
     SLOG_INFO("[Network] Server started — worker threads={}, IOCP concurrency={} (affinity cores={}, Mode: {})",
-              _workerThreadCount, _coreCount, _coreCount, modeName);
+              _workerThreadCount, _coreCount, _coreCount, serverName);
 }
 
 // IOCount 드레인 "전" 정지 — 송신 워커를 먼저 멈춰야 PostSend가 pin한 IOCount가 풀린다.
@@ -174,6 +174,15 @@ void CIOCPServer::TransportSendImmediate(CSession* session, int64_t sessionId)
 {
     (void)sessionId;
     PostSend(session);
+}
+
+// 보낸 뒤 끊기 — 링에 남은 것을 바로 제출하고, 이미 다 빠졌으면 여기서 끊는다(남았으면 완료가 ProcessSend 에서 본다).
+//   소켓은 세션을 놓을 때(ReleaseSession)만 닫으므로 pin 을 쥔 이 스레드가 소켓을 만져도 된다.
+void CIOCPServer::TransportKickAfterSend(CSession* session, int64_t sessionId)
+{
+    (void)sessionId;
+    PostSend(session);
+    TryCloseAfterSend(session);
 }
 
 // 틱 끝 dirty 배치 → 송신 (묶음을 가진 스레드가 호출)
@@ -385,6 +394,9 @@ void CIOCPServer::HandleCompletion(OVERLAPPED* overlapped, ULONG_PTR completionK
     }
     else if (ioFailed || bytesTransferred == 0)
     {
+        // 받기가 실패 없이 0바이트 = 상대가 정상으로 닫음. 실패는 표식 없이(ReleaseSession 이 입출력 실패로 친다)
+        if (!ioFailed && op == IOOperation::RECV)
+            session->MarkDisconnectReason(DisconnectReason::PeerClosed);
         RequestDisconnectSession(session);
     }
 
@@ -437,8 +449,9 @@ void CIOCPServer::PostRecv(CSession* session, bool skipAcquire)
         }
     }
 
-    // [불변식] 링이 가득 찰(bufCount==0) 수 없다 — 파싱 후 잔여는 불완전 패킷 조각뿐이라
-    //   MAX_PACKET_SIZE(1458) 미만인데 링 용량은 65535다. 파싱이 disconnect로 끝났다면
+    // [불변식] 링이 가득 찰(bufCount==0) 수 없다 — 파싱 후 잔여는 불완전 메시지 조각뿐이라
+    //   자르기 부품 최대 이하(기본 부품 셋 기준 · Start 가 MAX_LARGE_PACKET_SIZE(4096) 이하로 확인)인데
+    //   링 용량은 65535다. 파싱이 disconnect로 끝났다면
     //   위 AcquireSession이 먼저 실패한다. 이 용량 관계가 어긋나면 여기서 먼저 터진다.
     assert(bufCount > 0);
 

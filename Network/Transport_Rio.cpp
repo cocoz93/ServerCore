@@ -41,7 +41,10 @@ namespace
 // 세션 링버퍼 준비 — RIO는 등록 슬랩의 슬라이스를 쓴다 (TransportPostListen에서 InitExternal).
 bool CIOCPServer::TransportInitSessionBuffer(CSession* session)
 {
-    (void)session;
+    // 링 크기 설정(SetSessionBufferSizes)은 안 쓴다 — 슬랩 상수가 정한다. 바꿨으면 첫 세션에서 한 번 알린다
+    if (session == _sessions.front().get()
+        && (_recvRingBytes != DEFAULT_SESSION_RING_BYTES || _sendRingBytes != DEFAULT_SESSION_RING_BYTES))
+        SLOG_WARN("[RIO] Session ring sizes ignored — slab recv {} · send {}", RIO_RECV_RING_SIZE, RIO_SEND_RING_SIZE);
     return true;
 }
 
@@ -59,7 +62,17 @@ void CIOCPServer::TransportPreListenCleanup()
 //   스레드 기동 전(pre-_running)에 실패 가능한 자원을 전부 확보한다.
 bool CIOCPServer::TransportPostListen()
 {
-    bool rioReady = CRioApi::Load(_listenSocket);
+    // 함수 표는 아무 소켓으로나 얻는다 — 생성자 포트를 안 열었으면(0) 같은 플래그의 소켓을 잠깐 연다
+    SOCKET probe = _listenSocket;
+    SOCKET ownProbe = INVALID_SOCKET;
+    if (probe == INVALID_SOCKET)
+    {
+        ownProbe = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, TransportListenFlags());
+        probe = ownProbe;
+    }
+    bool rioReady = (probe != INVALID_SOCKET) && CRioApi::Load(probe);
+    if (ownProbe != INVALID_SOCKET)
+        closesocket(ownProbe);
 
     const size_t perSession = RIO_RECV_RING_SIZE + RIO_SEND_RING_SIZE;
     if (rioReady && !_rioSlab.Init(perSession * static_cast<size_t>(_maxClients)))
@@ -126,7 +139,8 @@ bool CIOCPServer::TransportPostListen()
         }
         _rioWorkers.clear();
         _rioSlab.Release();
-        closesocket(_listenSocket);
+        if (_listenSocket != INVALID_SOCKET)
+            closesocket(_listenSocket);
         _listenSocket = INVALID_SOCKET;
         WSACleanup();
         return false;
@@ -149,12 +163,12 @@ void CIOCPServer::TransportStartWorkers()
 }
 
 // 기동 완료 로그 — 스모크가 "RIO workers=" 문구로 팔(arm)을 판정한다 (변경 시 echo-smoke.ps1 동반 수정).
-void CIOCPServer::TransportLogStarted(const char* modeName) const
+void CIOCPServer::TransportLogStarted(const char* serverName) const
 {
     SLOG_INFO("[Network] Server started — RIO workers={}, slab={}MB, cq={}/worker (Mode: {})",
               _rioWorkerCount,
               ((RIO_RECV_RING_SIZE + RIO_SEND_RING_SIZE) * static_cast<size_t>(_maxClients)) >> 20,
-              static_cast<DWORD>(_maxClients) * static_cast<DWORD>(1 + _sendDepth) + 16, modeName);
+              static_cast<DWORD>(_maxClients) * static_cast<DWORD>(1 + _sendDepth) + 16, serverName);
 }
 
 void CIOCPServer::TransportStopBeforeDrain()
@@ -239,6 +253,26 @@ void CIOCPServer::TransportSendImmediate(CSession* session, int64_t sessionId)
         cmd.sessionId = sessionId;
         RioEnqueueCmd(ownerIdx, std::move(cmd));
     }
+}
+
+// 보낸 뒤 끊기 — 소켓을 닫는 일(RioCloseSocketOnOwner)이 소유 워커 몫이라 LINGER · shutdown 도 소유 워커에서 한다.
+//   소유 워커 위면 바로, 아니면 FlushSend 명령을 넘긴다(그 처리가 보낸 뒤 TryCloseAfterSend 를 부른다).
+void CIOCPServer::TransportKickAfterSend(CSession* session, int64_t sessionId)
+{
+    const int ownerIdx = RioOwnerIndex(sessionId);
+    if (t_rioWorkerIndex == ownerIdx)
+    {
+        PostSend(session);
+        TryCloseAfterSend(session);
+    }
+    else if (InterlockedExchange(&session->_queuedForSend, TRUE) == FALSE)
+    {
+        RioCmd cmd;
+        cmd.type = RioCmd::Type::FlushSend;
+        cmd.sessionId = sessionId;
+        RioEnqueueCmd(ownerIdx, std::move(cmd));
+    }
+    // 이미 FlushSend 가 큐에 있으면 그 처리가 본다 — 표식은 부른 쪽이 그 전에 세웠다
 }
 
 // 틱 끝 dirty 배치 → 소유 워커별 FlushSend 명령 핸드오프 (묶음을 가진 스레드가 호출)
@@ -415,6 +449,14 @@ void CIOCPServer::RioHandleCmd(RioWorker& worker, RioCmd& cmd)
             // 누락되지 않게 (기존 SendWorkerThread의 _queuedForSend 주석 로직 그대로).
             InterlockedExchange(&session->_queuedForSend, FALSE);
             PostSend(session);
+
+            // 보낸 뒤 끊기를 걸었고 보낼 것이 없었으면 완료가 안 온다 — 여기서 본다(pin 을 잡고)
+            if (session->_closeAfterSend.load(std::memory_order_acquire) && AcquireSession(session))
+            {
+                if (session->_sessionId == cmd.sessionId)
+                    TryCloseAfterSend(session);
+                IOCountDecrement(session);
+            }
         }
         break;
     }
@@ -467,6 +509,9 @@ int CIOCPServer::RioDrainCompletions(RioWorker& worker, int monitorIndex)
         }
         else
         {
+            // 받기가 성공으로 0바이트 = 상대가 정상으로 닫음(IOCP 팔 HandleCompletion 과 같은 판정)
+            if (isRecv && results[i].Status == NO_ERROR && bytes == 0)
+                session->MarkDisconnectReason(DisconnectReason::PeerClosed);
             RequestDisconnectSession(session);
         }
 
